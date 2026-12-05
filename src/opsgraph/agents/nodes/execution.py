@@ -1,18 +1,24 @@
-"""Knowledge, tool execution, response, failure-handling, and evaluation nodes."""
+"""Knowledge, ontology, tool execution, response, failure-handling, and evaluation nodes."""
 
 import time
 from collections.abc import Callable, Coroutine
 from typing import Any
 
+from rdflib import Graph
+
 from opsgraph.agents.state import OpsGraphState
 from opsgraph.api.schemas import (
     ActionType,
-    EvidenceItem,
     ExecutionStepTrace,
+    ExtractedEntities,
     IssueCategory,
+    PriorityLevel,
     ToolCallRecord,
     WorkflowStatus,
 )
+from opsgraph.knowledge import KnowledgeRetriever
+from opsgraph.knowledge.ontology_queries import query_ontology_evidence
+from opsgraph.providers import LLMProvider, MockLLMProvider, ProviderError
 from opsgraph.tools import OpsGraphMCPClient
 
 
@@ -35,30 +41,65 @@ def _append_trace(
     return trace
 
 
-def retrieve_knowledge(state: OpsGraphState) -> OpsGraphState:
-    """Retrieve relevant policy/runbook chunks (wired to ChromaDB RAG in Phase 7)."""
-    start = time.perf_counter()
-    existing = list(state.get("rag_evidence", []))
-    trace = _append_trace(
-        state,
-        "retrieve_knowledge",
-        start,
-        {"evidence_count": len(existing)},
-    )
-    return {"rag_evidence": existing, "trace": trace}
+def make_retrieve_knowledge_node(
+    retriever: KnowledgeRetriever | None = None,
+) -> Callable[[OpsGraphState], OpsGraphState]:
+    """Create a LangGraph node that queries ChromaDB RAG for policy evidence."""
+
+    def retrieve_knowledge(state: OpsGraphState) -> OpsGraphState:
+        start = time.perf_counter()
+        if retriever is None:
+            existing = list(state.get("rag_evidence", []))
+            trace = _append_trace(
+                state, "retrieve_knowledge", start, {"evidence_count": len(existing)}
+            )
+            return {"rag_evidence": existing, "trace": trace}
+
+        message = state.get("message", "")
+        category = state.get("category", IssueCategory.UNKNOWN)
+        cat_filter = (
+            category.value
+            if category not in {IssueCategory.UNKNOWN, IssueCategory.OUT_OF_SCOPE}
+            else None
+        )
+        results = retriever.retrieve(message, top_k=3, category=cat_filter)
+        if not results and cat_filter is not None:
+            results = retriever.retrieve(message, top_k=3, category=None)
+
+        trace = _append_trace(
+            state,
+            "retrieve_knowledge",
+            start,
+            {"evidence_count": len(results), "category_filter": cat_filter},
+        )
+        return {"rag_evidence": results, "trace": trace}
+
+    return retrieve_knowledge
 
 
-def query_ontology(state: OpsGraphState) -> OpsGraphState:
-    """Query enterprise RDF ontology facts (wired to RDFLib/SPARQL in Phase 8)."""
-    start = time.perf_counter()
-    existing = list(state.get("ontology_facts", []))
-    trace = _append_trace(
-        state,
-        "query_ontology",
-        start,
-        {"fact_count": len(existing)},
-    )
-    return {"ontology_facts": existing, "trace": trace}
+def make_query_ontology_node(
+    ontology_graph: Graph | None = None,
+) -> Callable[[OpsGraphState], OpsGraphState]:
+    """Create a LangGraph node that queries the enterprise RDF ontology via SPARQL."""
+
+    def query_ontology(state: OpsGraphState) -> OpsGraphState:
+        start = time.perf_counter()
+        if ontology_graph is None:
+            existing = list(state.get("ontology_facts", []))
+            trace = _append_trace(state, "query_ontology", start, {"fact_count": len(existing)})
+            return {"ontology_facts": existing, "trace": trace}
+
+        category = state.get("category", IssueCategory.UNKNOWN)
+        entities = state.get("entities", ExtractedEntities())
+        facts = query_ontology_evidence(
+            ontology_graph,
+            issue_category=category.value,
+            employee_id=entities.employee_id,
+        )
+        trace = _append_trace(state, "query_ontology", start, {"fact_count": len(facts)})
+        return {"ontology_facts": facts, "trace": trace}
+
+    return query_ontology
 
 
 def make_execute_tools_node(
@@ -92,49 +133,57 @@ def make_execute_tools_node(
     return execute_tools
 
 
-def generate_response(state: OpsGraphState) -> OpsGraphState:
-    """Generate an evidence-grounded response from tool outputs and retrieved evidence."""
-    start = time.perf_counter()
-    category = state.get("category", IssueCategory.UNKNOWN)
-    action = state.get("action", ActionType.PROVIDE_GUIDANCE)
-    tool_calls = state.get("tool_calls", [])
-    rag_evidence: list[EvidenceItem] = state.get("rag_evidence", [])
+def make_generate_response_node(
+    provider: LLMProvider | None = None,
+) -> Callable[[OpsGraphState], OpsGraphState]:
+    """Create a LangGraph node that generates an evidence-grounded response."""
+    active_provider: LLMProvider = provider or MockLLMProvider()
 
-    lines: list[str] = [
-        f"Issue classified as '{category.value}' (action: {action.value})."
-    ]
+    def generate_response(state: OpsGraphState) -> OpsGraphState:
+        start = time.perf_counter()
+        category = state.get("category", IssueCategory.UNKNOWN)
+        priority = state.get("priority", PriorityLevel.MEDIUM)
+        action = state.get("action", ActionType.PROVIDE_GUIDANCE)
+        evidence = list(state.get("rag_evidence", [])) + list(state.get("ontology_facts", []))
+        tool_calls = state.get("tool_calls", [])
 
-    for call in tool_calls:
-        if not call.success or not call.result:
-            continue
-        if call.tool_name == "get_device_vpn_status" and call.result.get("found"):
-            diagnosis = call.result.get("diagnosis", "")
-            device_id = call.result.get("device_id", "unknown")
-            lines.append(f"Device {device_id} VPN check: {diagnosis}")
-        elif call.tool_name == "get_troubleshooting_steps" and call.result.get("found"):
-            steps = call.result.get("steps", [])
-            if steps:
-                lines.append("Recommended steps:")
-                for idx, step in enumerate(steps, start=1):
-                    lines.append(f"{idx}. {step}")
+        try:
+            llm_resp = active_provider.generate_grounded_response(
+                message=state.get("message", ""),
+                category=category.value,
+                priority=priority.value,
+                action=action.value,
+                evidence=evidence,
+                tool_calls=tool_calls,
+            )
+            trace = _append_trace(
+                state,
+                "generate_response",
+                start,
+                {
+                    "provider_mode": llm_resp.provider_mode,
+                    "model_name": llm_resp.model_name,
+                    "response_length": len(llm_resp.content),
+                },
+            )
+            return {
+                "status": WorkflowStatus.COMPLETED,
+                "response_text": llm_resp.content,
+                "provider_mode": llm_resp.provider_mode,
+                "trace": trace,
+            }
+        except ProviderError as exc:
+            trace = _append_trace(
+                state, "generate_response", start, {"error": str(exc)}, status="error"
+            )
+            return {
+                "status": WorkflowStatus.FAILED,
+                "response_text": f"Response generation failed: {exc}",
+                "provider_mode": active_provider.provider_mode,
+                "trace": trace,
+            }
 
-    if rag_evidence:
-        titles = ", ".join(item.title for item in rag_evidence[:3])
-        lines.append(f"Referenced policies: {titles}.")
-
-    response_text = "\n".join(lines)
-    trace = _append_trace(
-        state,
-        "generate_response",
-        start,
-        {"provider_mode": "mock", "response_length": len(response_text)},
-    )
-    return {
-        "status": WorkflowStatus.COMPLETED,
-        "response_text": response_text,
-        "provider_mode": "mock",
-        "trace": trace,
-    }
+    return generate_response
 
 
 def request_clarification(state: OpsGraphState) -> OpsGraphState:
@@ -207,6 +256,8 @@ def evaluate_result(state: OpsGraphState) -> OpsGraphState:
         "has_response": bool(state.get("response_text", "").strip()),
         "tool_count": total_tools,
         "tool_success_rate": tool_success_rate,
+        "evidence_count": len(state.get("rag_evidence", []))
+        + len(state.get("ontology_facts", [])),
         "trace_steps": len(state.get("trace", [])) + 1,
     }
     trace = _append_trace(state, "evaluate_result", start, evaluation)

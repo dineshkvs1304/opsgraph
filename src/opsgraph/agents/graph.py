@@ -4,16 +4,17 @@ from typing import Any
 from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
+from rdflib import Graph
 
 from opsgraph.agents.nodes.execution import (
     evaluate_result,
-    generate_response,
     handle_tool_failure,
     make_execute_tools_node,
-    query_ontology,
+    make_generate_response_node,
+    make_query_ontology_node,
+    make_retrieve_knowledge_node,
     reject_out_of_scope,
     request_clarification,
-    retrieve_knowledge,
 )
 from opsgraph.agents.nodes.intake import classify_request, extract_entities
 from opsgraph.agents.nodes.planning import decide_next_action, plan_tools
@@ -28,23 +29,38 @@ from opsgraph.api.schemas import (
     SupportRequestResponse,
     WorkflowStatus,
 )
+from opsgraph.knowledge import KnowledgeRetriever
+from opsgraph.providers import LLMProvider, create_llm_provider
 from opsgraph.tools import OpsGraphMCPClient
 
 
-def build_opsgraph_workflow(mcp_client: OpsGraphMCPClient | None = None) -> Any:
+def build_opsgraph_workflow(
+    *,
+    mcp_client: OpsGraphMCPClient | None = None,
+    retriever: KnowledgeRetriever | None = None,
+    ontology_graph: Graph | None = None,
+    llm_provider: LLMProvider | None = None,
+) -> Any:
     """Build and compile the OpsGraph LangGraph StateGraph."""
     client = mcp_client or OpsGraphMCPClient()
+    provider = llm_provider or create_llm_provider()
     graph = StateGraph(OpsGraphState)
 
     graph.add_node("classify_request", classify_request)
     graph.add_node("extract_entities", extract_entities)
-    graph.add_node("retrieve_knowledge", retrieve_knowledge)
-    graph.add_node("query_ontology", query_ontology)
+    # LangGraph's add_node stubs infer Never for factory-returned callables in mypy
+    graph.add_node(
+        "retrieve_knowledge", make_retrieve_knowledge_node(retriever)  # type: ignore[arg-type]
+    )
+    graph.add_node(
+        "query_ontology", make_query_ontology_node(ontology_graph)  # type: ignore[arg-type]
+    )
     graph.add_node("plan_tools", plan_tools)
-    # LangGraph's add_node stubs infer Never for async callables in mypy
-    graph.add_node("execute_tools", make_execute_tools_node(client)) # type: ignore[arg-type]
+    graph.add_node("execute_tools", make_execute_tools_node(client))  # type: ignore[arg-type]
     graph.add_node("decide_next_action", decide_next_action)
-    graph.add_node("generate_response", generate_response)
+    graph.add_node(
+        "generate_response", make_generate_response_node(provider)  # type: ignore[arg-type]
+    )
     graph.add_node("request_clarification", request_clarification)
     graph.add_node("handle_tool_failure", handle_tool_failure)
     graph.add_node("reject_out_of_scope", reject_out_of_scope)
@@ -87,10 +103,18 @@ async def run_workflow(
     *,
     request_id: str | None = None,
     mcp_client: OpsGraphMCPClient | None = None,
+    retriever: KnowledgeRetriever | None = None,
+    ontology_graph: Graph | None = None,
+    llm_provider: LLMProvider | None = None,
 ) -> SupportRequestResponse:
     """Execute the full OpsGraph workflow and return a structured response."""
     req_id = request_id or f"REQ-{uuid4().hex[:8].upper()}"
-    workflow = build_opsgraph_workflow(mcp_client=mcp_client)
+    workflow = build_opsgraph_workflow(
+        mcp_client=mcp_client,
+        retriever=retriever,
+        ontology_graph=ontology_graph,
+        llm_provider=llm_provider,
+    )
 
     initial_state: OpsGraphState = {
         "request_id": req_id,
