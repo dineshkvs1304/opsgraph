@@ -7,6 +7,7 @@ from opsgraph.config import Settings, get_settings
 
 
 def test_default_settings_use_mock_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPSGRAPH_ENV", raising=False)
     monkeypatch.delenv("OPSGRAPH_LLM_PROVIDER", raising=False)
     monkeypatch.delenv("OPSGRAPH_DATABASE_URL", raising=False)
 
